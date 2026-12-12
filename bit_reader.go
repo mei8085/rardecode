@@ -31,6 +31,13 @@ func (r *rar5BitReader) ReadByte() (byte, error) {
 
 func (r *rar5BitReader) reset(br byteReader) {
 	r.r = br
+	// a new stream always starts at a block boundary, so no bits remain
+	// from any previous stream. clearing the limit also makes the decoder
+	// ask for a new block header first rather than reading leftover bits
+	// as data.
+	r.l = 0
+	r.n = 0
+	r.v = 0
 }
 
 // setLimit sets the maximum bit count that can be read.

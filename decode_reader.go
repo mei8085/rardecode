@@ -64,6 +64,14 @@ type decodeReader struct {
 	w    int    // index in win for writes (end)
 	off  int    // offset for copyBytes overflow
 	len  int    // length of copyBytes overflow
+
+	// poison is set when the compressed stream fails to decode. In a solid
+	// archive the decode window and tables are shared with the following
+	// files, so once decoding fails they can no longer be trusted. Keeping
+	// the error sticky prevents retrying a corrupt stream, returning
+	// garbage for the files that depend on it, and repeatedly expanding
+	// decode state on each subsequent read.
+	poison error
 }
 
 func (d *decodeReader) init(f archiveFile, ver int, size int, reset, arcSolid bool, unPackedSize int64) error {
@@ -72,10 +80,20 @@ func (d *decodeReader) init(f archiveFile, ver int, size int, reset, arcSolid bo
 	d.err = nil
 	d.solid = arcSolid
 	d.len = 0
-	if reset {
-		d.fl = nil
-	}
 	d.archiveFile = f
+	if reset {
+		// a non-solid file does not depend on the previous dictionary
+		// and starts a new chain, so any earlier failure is discarded.
+		d.fl = nil
+		d.poison = nil
+	}
+	if d.poison != nil {
+		// this file is part of a solid chain whose dictionary failed to
+		// decode. report the failure instead of decoding corrupt data.
+		// drain the window so no stale bytes are returned either.
+		d.r = d.w
+		return nil
+	}
 
 	// initialize window
 	size = max(size, minWindowSize)
@@ -193,8 +211,22 @@ func (d *decodeReader) readErr() error {
 	return err
 }
 
+// setPoison remembers a failure of the compressed stream. In a solid archive
+// the decode window and tables are shared with the following files, so once
+// decoding fails they cannot be trusted. Keeping the error sticky prevents
+// retrying a corrupt stream, returning garbage for the files that depend on
+// it, and repeatedly expanding decode state on each subsequent read.
+func (d *decodeReader) setPoison(err error) {
+	if d.poison == nil && err != nil && err != io.EOF {
+		d.poison = err
+	}
+}
+
 // fill the decodeReader window
 func (d *decodeReader) fill() error {
+	if d.poison != nil {
+		return d.poison
+	}
 	if d.err != nil {
 		return d.readErr()
 	}
@@ -207,6 +239,10 @@ func (d *decodeReader) fill() error {
 		}
 	}
 	d.err = d.dec.fill(d) // fill window using decoder
+	if d.err != nil {
+		// io.EOF is a normal end of stream and is not sticky.
+		d.setPoison(d.err)
+	}
 	if d.w == d.r {
 		return d.readErr()
 	}
@@ -250,6 +286,9 @@ func (d *decodeReader) processFilters() ([]byte, error) {
 		// run filter passing buffer and total bytes read so far
 		b, err = f.filter(b, d.tot)
 		if err != nil {
+			// a failing filter means the decode state can no longer be
+			// trusted for the rest of the solid chain.
+			d.setPoison(err)
 			return nil, err
 		}
 		if len(d.fl) == 0 {
@@ -264,13 +303,18 @@ func (d *decodeReader) processFilters() ([]byte, error) {
 			return b, nil
 		}
 		if f.length != len(b) {
-			return nil, ErrInvalidFilter
+			err = ErrInvalidFilter
+			d.setPoison(err)
+			return nil, err
 		}
 	}
 }
 
 // decode fills the window, processes filters and sets outbuf to the current valid output.
 func (d *decodeReader) decode() error {
+	if d.poison != nil {
+		return d.poison
+	}
 	// fill window if needed
 	if d.w == d.r {
 		err := d.fill()
@@ -291,7 +335,11 @@ func (d *decodeReader) decode() error {
 	// check filters
 	f := d.fl[0]
 	if f.offset < 0 {
-		return ErrInvalidFilter
+		// filter state is invalid; the rest of the solid chain can no
+		// longer be decoded.
+		err := ErrInvalidFilter
+		d.setPoison(err)
+		return err
 	}
 	if f.offset > 0 {
 		// filter not at current read index, output bytes before it
@@ -379,10 +427,18 @@ func (d *decodeReader) WriteTo(w io.Writer) (int64, error) {
 
 func (d *decodeReader) nextFile() (*fileBlockList, error) {
 	if d.solid {
+		// Consume the remainder of the current file so the decoder
+		// state is advanced for the next file in the solid chain.
 		_, err := io.Copy(io.Discard, d)
-		if err != nil {
+		if err != nil && d.poison == nil {
 			return nil, err
 		}
+		// If decoding failed, the rest of this stream cannot be decoded
+		// either. Skip over the remaining packed data rather than
+		// returning the error: the failing file has already reported
+		// it, the following files in the solid chain will report the
+		// same poisoned error, and files that start a new chain must
+		// still be readable.
 	}
 	return d.archiveFile.nextFile()
 }
