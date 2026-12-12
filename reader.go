@@ -555,18 +555,54 @@ func (l *limitedReader) ReadByte() (byte, error) {
 
 func (l *limitedReader) writeToN(w io.Writer, n int64) (int64, error) {
 	diff := l.size - l.offset
-	m, err := l.archiveFile.writeToN(w, min(diff, n))
+	if diff <= 0 {
+		return 0, nil
+	}
+	want := diff
+	if n > 0 && n < want {
+		want = n
+	}
+	m, err := l.archiveFile.writeToN(w, want)
 	l.offset += m
-	if m < n && err == nil {
-		err = io.EOF
+	if m < want {
+		// the member ended before the declared size was reached. report
+		// the same truncation error as Read instead of letting the end
+		// of the packed data look like a clean end of data.
+		if err == nil || err == io.EOF {
+			return m, ErrShortFile
+		}
+		return m, err
+	}
+	if err == io.EOF {
+		// all requested bytes were written, so the member is not short.
+		err = nil
+	}
+	if m < n {
+		return m, io.EOF
 	}
 	return m, err
 }
 
 func (l *limitedReader) WriteTo(w io.Writer) (int64, error) {
 	diff := l.size - l.offset
+	if diff <= 0 {
+		return 0, nil
+	}
 	n, err := l.archiveFile.writeToN(w, diff)
 	l.offset += n
+	if n < diff {
+		// the member is shorter than its declared unpacked size.
+		// this must be reported as truncated data, not a clean EOF,
+		// regardless of whether the file checksum is being verified.
+		if err == nil || err == io.EOF {
+			return n, ErrShortFile
+		}
+		return n, err
+	}
+	if err == io.EOF {
+		// exactly the declared number of bytes was written.
+		err = nil
+	}
 	return n, err
 }
 

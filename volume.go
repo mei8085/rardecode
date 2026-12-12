@@ -210,6 +210,11 @@ func (v *readerVolume) writeToAtMost(w io.Writer, n int64) (int64, error) {
 	}
 	l, err := v.br.writeToN(w, n)
 	v.n -= l
+	if err == io.EOF && v.n > 0 {
+		// the volume ended before the block's declared data was read,
+		// report it the same way Read and ReadByte do.
+		err = io.ErrUnexpectedEOF
+	}
 	return l, err
 }
 
